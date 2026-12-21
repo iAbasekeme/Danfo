@@ -29,6 +29,13 @@
       "when": 1734800300000,
       "tag": "0003_phase4_control",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1734800400000,
+      "tag": "0004_phase5_observability",
+      "breakpoints": true
     }
   ]
 }

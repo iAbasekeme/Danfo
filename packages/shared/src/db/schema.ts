@@ -27,6 +27,7 @@ export const jobs = pgTable(
     concurrencyKey: text('concurrency_key'),
     concurrencyLimit: integer('concurrency_limit'),
     idempotencyKey: text('idempotency_key'),
+    traceparent: text('traceparent'),
     attempt: integer('attempt').notNull().default(0),
     maxAttempts: integer('max_attempts').notNull().default(3),
     leasedBy: text('leased_by'),

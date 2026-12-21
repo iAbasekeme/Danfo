@@ -5,6 +5,7 @@ export interface OutboxJobEnvelope {
   queue: string;
   name: string;
   priority: PriorityBand;
+  traceparent?: string | null;
 }
 
 export interface CreateJobRequest {
@@ -64,6 +65,7 @@ export interface JobRecord {
   concurrencyKey: string | null;
   concurrencyLimit: number | null;
   idempotencyKey: string | null;
+  traceparent: string | null;
   attempt: number;
   maxAttempts: number;
   leasedBy: string | null;

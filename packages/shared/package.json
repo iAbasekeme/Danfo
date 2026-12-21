@@ -17,6 +17,10 @@
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.57.0",
+    "@opentelemetry/resources": "^1.30.0",
+    "@opentelemetry/sdk-trace-base": "^1.30.0",
     "cron-parser": "^4.9.0",
     "drizzle-orm": "^0.38.3",
     "ioredis": "^5.4.2",
