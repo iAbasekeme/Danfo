@@ -9,7 +9,8 @@
     "start": "tsx src/demo.ts",
     "start:phase2": "tsx src/phase2-demo.ts",
     "start:phase3": "tsx src/phase3-demo.ts",
-    "start:phase4": "tsx src/phase4-demo.ts"
+    "start:phase4": "tsx src/phase4-demo.ts",
+    "start:phase5": "tsx src/phase5-demo.ts"
   },
   "dependencies": {
     "@danfo/sdk": "workspace:*"

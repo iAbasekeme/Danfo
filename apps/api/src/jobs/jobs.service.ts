@@ -85,7 +85,7 @@ export class JobsService {
         },
       },
       async (span) => {
-        const traceparent = injectTraceparent();
+        const traceparent = injectTraceparent(span);
 
         const result = await this.db.transaction(async (tx) => {
           if (dto.idempotencyKey) {

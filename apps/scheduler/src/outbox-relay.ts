@@ -135,8 +135,8 @@ export class OutboxRelay {
               'messaging.destination.name': event.routingKey,
             },
           },
-          async () => {
-            const propagatedTraceparent = injectTraceparent();
+          async (span) => {
+            const propagatedTraceparent = injectTraceparent(span);
             const body = Buffer.from(
               JSON.stringify({
                 ...event.payload,

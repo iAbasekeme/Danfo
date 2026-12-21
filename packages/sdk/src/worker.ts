@@ -472,8 +472,8 @@ export class DanfoWorker {
               'danfo.worker.id': this.workerId,
             },
           },
-          async () => {
-            const activeTraceparent = injectTraceparent() ?? parentTraceparent;
+          async (span) => {
+            const activeTraceparent = injectTraceparent(span) ?? parentTraceparent;
             return this.handler({
               id: claimed.id,
               queue: claimed.queue,

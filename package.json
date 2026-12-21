@@ -18,6 +18,7 @@
     "demo:phase2": "pnpm --filter @danfo/flyrinzo-demo start:phase2",
     "demo:phase3": "pnpm --filter @danfo/flyrinzo-demo start:phase3",
     "demo:phase4": "pnpm --filter @danfo/flyrinzo-demo start:phase4",
+    "demo:phase5": "pnpm --filter @danfo/flyrinzo-demo start:phase5",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
     "infra:logs": "docker compose logs -f"
