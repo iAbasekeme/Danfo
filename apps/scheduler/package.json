@@ -11,7 +11,8 @@
   "dependencies": {
     "@danfo/shared": "workspace:*",
     "amqplib": "^0.10.5",
-    "drizzle-orm": "^0.38.3"
+    "drizzle-orm": "^0.38.3",
+    "ioredis": "^5.4.2"
   },
   "devDependencies": {
     "@types/amqplib": "^0.10.6",

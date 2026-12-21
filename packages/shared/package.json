@@ -17,6 +17,7 @@
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {
+    "cron-parser": "^4.9.0",
     "drizzle-orm": "^0.38.3",
     "pg": "^8.13.1"
   },
