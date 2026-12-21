@@ -48,6 +48,24 @@ export class CreateScheduleDto {
   priority?: PriorityBand;
 
   @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  tenantId?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  concurrencyKey?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(10_000)
+  concurrencyLimit?: number;
+
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(20)

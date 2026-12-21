@@ -71,6 +71,9 @@ export class JobsService {
             name: dto.name,
             payload: dto.payload,
             priority,
+            tenantId: dto.tenantId ?? null,
+            concurrencyKey: dto.concurrencyKey ?? null,
+            concurrencyLimit: dto.concurrencyLimit ?? null,
             state: initialState,
             runAt,
             idempotencyKey: dto.idempotencyKey,
@@ -102,7 +105,7 @@ export class JobsService {
           await tx.insert(outboxEvents).values({
             jobId: inserted.id,
             queue: inserted.queue,
-            routingKey: rabbitQueueName(inserted.queue),
+            routingKey: rabbitQueueName(inserted.queue, inserted.priority),
             payload: {
               jobId: inserted.id,
               queue: inserted.queue,
@@ -122,6 +125,9 @@ export class JobsService {
           name: dto.name,
           payload: dto.payload,
           priority,
+          tenantId: dto.tenantId ?? null,
+          concurrencyKey: dto.concurrencyKey ?? null,
+          concurrencyLimit: dto.concurrencyLimit ?? null,
           state: initialState,
           runAt,
           maxAttempts,
@@ -134,7 +140,7 @@ export class JobsService {
         await tx.insert(outboxEvents).values({
           jobId: inserted.id,
           queue: inserted.queue,
-          routingKey: rabbitQueueName(inserted.queue),
+          routingKey: rabbitQueueName(inserted.queue, inserted.priority),
           payload: {
             jobId: inserted.id,
             queue: inserted.queue,

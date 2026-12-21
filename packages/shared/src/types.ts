@@ -12,6 +12,9 @@ export interface CreateJobRequest {
   name: string;
   payload: Record<string, unknown>;
   priority?: PriorityBand;
+  tenantId?: string;
+  concurrencyKey?: string;
+  concurrencyLimit?: number;
   idempotencyKey?: string;
   maxAttempts?: number;
   backoffBaseMs?: number;
@@ -34,6 +37,9 @@ export interface CreateScheduleRequest {
   cronExpr: string;
   timezone?: string;
   priority?: PriorityBand;
+  tenantId?: string;
+  concurrencyKey?: string;
+  concurrencyLimit?: number;
   maxAttempts?: number;
   backoffBaseMs?: number;
   leaseDurationMs?: number;
@@ -54,6 +60,9 @@ export interface JobRecord {
   payload: Record<string, unknown>;
   state: JobState;
   priority: PriorityBand;
+  tenantId: string | null;
+  concurrencyKey: string | null;
+  concurrencyLimit: number | null;
   idempotencyKey: string | null;
   attempt: number;
   maxAttempts: number;
@@ -78,6 +87,9 @@ export interface ScheduleRecord {
   cronExpr: string;
   timezone: string;
   priority: PriorityBand;
+  tenantId: string | null;
+  concurrencyKey: string | null;
+  concurrencyLimit: number | null;
   maxAttempts: number;
   backoffBaseMs: number;
   leaseDurationMs: number;

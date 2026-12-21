@@ -106,6 +106,9 @@ importers:
       drizzle-orm:
         specifier: ^0.38.3
         version: 0.38.4(@types/pg@8.23.1)(pg@8.23.1)
+      ioredis:
+        specifier: ^5.4.2
+        version: 5.11.1
     devDependencies:
       '@types/amqplib':
         specifier: ^0.10.6
@@ -125,6 +128,9 @@ importers:
       drizzle-orm:
         specifier: ^0.38.3
         version: 0.38.4(@types/pg@8.23.1)(pg@8.23.1)
+      ioredis:
+        specifier: ^5.4.2
+        version: 5.11.1
       pg:
         specifier: ^8.13.1
         version: 8.23.1

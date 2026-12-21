@@ -19,6 +19,7 @@
   "dependencies": {
     "cron-parser": "^4.9.0",
     "drizzle-orm": "^0.38.3",
+    "ioredis": "^5.4.2",
     "pg": "^8.13.1"
   },
   "devDependencies": {

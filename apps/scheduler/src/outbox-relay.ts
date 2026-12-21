@@ -3,6 +3,7 @@ import { asc, inArray, isNull } from 'drizzle-orm';
 import {
   DEFAULT_QUEUE,
   outboxEvents,
+  PRIORITY_BANDS,
   rabbitQueueName,
   type DanfoDb,
 } from '@danfo/shared';
@@ -37,7 +38,9 @@ export class OutboxRelay {
   async start(): Promise<void> {
     this.connection = await amqp.connect(this.rabbitUrl);
     this.channel = await this.connection.createConfirmChannel();
-    await this.ensureQueue(rabbitQueueName(DEFAULT_QUEUE));
+    for (const band of PRIORITY_BANDS) {
+      await this.ensureQueue(rabbitQueueName(DEFAULT_QUEUE, band));
+    }
 
     this.running = true;
     console.log(

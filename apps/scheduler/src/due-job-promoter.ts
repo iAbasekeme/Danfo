@@ -97,7 +97,7 @@ export class DueJobPromoter {
         due.map((job) => ({
           jobId: job.id,
           queue: job.queue,
-          routingKey: rabbitQueueName(job.queue),
+          routingKey: rabbitQueueName(job.queue, job.priority),
           payload: {
             jobId: job.id,
             queue: job.queue,

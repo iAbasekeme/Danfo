@@ -105,6 +105,9 @@ export class CronDispatcher {
               },
             },
             priority: schedule.priority,
+            tenantId: schedule.tenantId,
+            concurrencyKey: schedule.concurrencyKey,
+            concurrencyLimit: schedule.concurrencyLimit,
             state: 'queued',
             runAt: now,
             idempotencyKey,
@@ -122,7 +125,7 @@ export class CronDispatcher {
           await tx.insert(outboxEvents).values({
             jobId: inserted.id,
             queue: inserted.queue,
-            routingKey: rabbitQueueName(inserted.queue),
+            routingKey: rabbitQueueName(inserted.queue, inserted.priority),
             payload: {
               jobId: inserted.id,
               queue: inserted.queue,

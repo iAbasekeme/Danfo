@@ -23,6 +23,9 @@ export const jobs = pgTable(
     payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
     state: text('state').$type<JobState>().notNull().default('queued'),
     priority: text('priority').$type<PriorityBand>().notNull().default('default'),
+    tenantId: text('tenant_id'),
+    concurrencyKey: text('concurrency_key'),
+    concurrencyLimit: integer('concurrency_limit'),
     idempotencyKey: text('idempotency_key'),
     attempt: integer('attempt').notNull().default(0),
     maxAttempts: integer('max_attempts').notNull().default(3),
@@ -49,6 +52,9 @@ export const jobs = pgTable(
     index('jobs_scheduled_run_at_idx')
       .on(table.runAt)
       .where(sql`${table.state} = 'scheduled'`),
+    index('jobs_tenant_state_idx')
+      .on(table.tenantId, table.state)
+      .where(sql`${table.tenantId} IS NOT NULL`),
   ],
 );
 
@@ -102,6 +108,9 @@ export const cronSchedules = pgTable(
     cronExpr: text('cron_expr').notNull(),
     timezone: text('timezone').notNull().default('UTC'),
     priority: text('priority').$type<PriorityBand>().notNull().default('default'),
+    tenantId: text('tenant_id'),
+    concurrencyKey: text('concurrency_key'),
+    concurrencyLimit: integer('concurrency_limit'),
     maxAttempts: integer('max_attempts').notNull().default(3),
     backoffBaseMs: integer('backoff_base_ms').notNull().default(1_000),
     leaseDurationMs: integer('lease_duration_ms').notNull().default(30_000),
