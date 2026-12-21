@@ -1,9 +1,12 @@
 import type {
   CreateJobRequest,
+  CreateScheduleRequest,
   JobRecord,
   JobState,
   PriorityBand,
   ReplayJobRequest,
+  ScheduleRecord,
+  UpdateScheduleRequest,
 } from '@danfo/shared';
 
 export interface DanfoClientOptions {
@@ -16,6 +19,8 @@ export interface AddJobOptions {
   maxAttempts?: number;
   backoffBaseMs?: number;
   leaseDurationMs?: number;
+  delayMs?: number;
+  runAt?: string | Date;
 }
 
 export interface AddJobResponse {
@@ -53,6 +58,14 @@ export interface ReplayJobResponse {
   job: JobRecord;
 }
 
+export interface ScheduleResponse {
+  schedule: ScheduleRecord;
+}
+
+export interface ListSchedulesResponse {
+  items: ScheduleRecord[];
+}
+
 export class DanfoQueue {
   constructor(
     private readonly client: DanfoClient,
@@ -73,6 +86,11 @@ export class DanfoQueue {
       maxAttempts: options.maxAttempts,
       backoffBaseMs: options.backoffBaseMs,
       leaseDurationMs: options.leaseDurationMs,
+      delayMs: options.delayMs,
+      runAt:
+        options.runAt instanceof Date
+          ? options.runAt.toISOString()
+          : options.runAt,
     });
   }
 }
@@ -149,5 +167,74 @@ export class DanfoClient {
       );
     }
     return (await res.json()) as ReplayJobResponse;
+  }
+
+  async createSchedule(request: CreateScheduleRequest): Promise<ScheduleResponse> {
+    const res = await fetch(`${this.apiUrl}/schedules`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Danfo API POST /schedules failed (${res.status}): ${body}`);
+    }
+    return (await res.json()) as ScheduleResponse;
+  }
+
+  async listSchedules(): Promise<ListSchedulesResponse> {
+    const res = await fetch(`${this.apiUrl}/schedules`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Danfo API GET /schedules failed (${res.status}): ${body}`);
+    }
+    return (await res.json()) as ListSchedulesResponse;
+  }
+
+  async getSchedule(scheduleId: string): Promise<ScheduleResponse> {
+    const res = await fetch(
+      `${this.apiUrl}/schedules/${encodeURIComponent(scheduleId)}`,
+    );
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(
+        `Danfo API GET /schedules/${scheduleId} failed (${res.status}): ${body}`,
+      );
+    }
+    return (await res.json()) as ScheduleResponse;
+  }
+
+  async updateSchedule(
+    scheduleId: string,
+    request: UpdateScheduleRequest,
+  ): Promise<ScheduleResponse> {
+    const res = await fetch(
+      `${this.apiUrl}/schedules/${encodeURIComponent(scheduleId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(request),
+      },
+    );
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(
+        `Danfo API PATCH /schedules/${scheduleId} failed (${res.status}): ${body}`,
+      );
+    }
+    return (await res.json()) as ScheduleResponse;
+  }
+
+  async deleteSchedule(scheduleId: string): Promise<void> {
+    const res = await fetch(
+      `${this.apiUrl}/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: 'DELETE' },
+    );
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(
+        `Danfo API DELETE /schedules/${scheduleId} failed (${res.status}): ${body}`,
+      );
+    }
   }
 }
