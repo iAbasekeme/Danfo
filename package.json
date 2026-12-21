@@ -1,0 +1,22 @@
+{
+  "name": "danfo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Distributed background job platform in Node.js + TypeScript",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "db:migrate": "pnpm --filter @danfo/shared db:migrate",
+    "db:generate": "pnpm --filter @danfo/shared db:generate",
+    "dev:api": "pnpm --filter @danfo/api dev",
+    "dev:scheduler": "pnpm --filter @danfo/scheduler dev",
+    "demo": "pnpm --filter @danfo/flyrinzo-demo start",
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "infra:logs": "docker compose logs -f"
+  }
+}
