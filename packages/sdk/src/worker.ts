@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from 'amqplib';
 import { and, eq, sql } from 'drizzle-orm';
 import {
+  computeBackoffMs,
   createDb,
   DEFAULT_QUEUE,
   jobAttempts,
@@ -18,6 +19,8 @@ export interface WorkerJobContext {
   name: string;
   payload: Record<string, unknown>;
   attempt: number;
+  maxAttempts: number;
+  signal: AbortSignal;
 }
 
 export type JobHandler = (
@@ -30,6 +33,8 @@ export interface DanfoWorkerOptions {
   databaseUrl: string;
   prefetch?: number;
   workerId?: string;
+  /** Renew job lease automatically while handler runs (default: true). */
+  autoRenewLease?: boolean;
   handler: JobHandler;
 }
 
@@ -39,6 +44,7 @@ export class DanfoWorker {
   private readonly databaseUrl: string;
   private readonly prefetch: number;
   private readonly workerId: string;
+  private readonly autoRenewLease: boolean;
   private readonly handler: JobHandler;
 
   private dbHandle: DbHandle | null = null;
@@ -53,6 +59,7 @@ export class DanfoWorker {
     this.prefetch = options.prefetch ?? 5;
     this.workerId =
       options.workerId ?? `${os.hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
+    this.autoRenewLease = options.autoRenewLease ?? true;
     this.handler = options.handler;
   }
 
@@ -108,13 +115,15 @@ export class DanfoWorker {
       return;
     }
 
-    // Atomically claim the job in Postgres (queued -> active, attempt += 1)
+    // 1. Atomically claim the job and acquire a lease in Postgres
     const claimed = await db.transaction(async (tx) => {
       const [row] = await tx
         .update(jobs)
         .set({
           state: 'active',
           attempt: sql`${jobs.attempt} + 1`,
+          leasedBy: this.workerId,
+          leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
           updatedAt: new Date(),
         })
         .where(and(eq(jobs.id, envelope.jobId), eq(jobs.state, 'queued')))
@@ -142,6 +151,48 @@ export class DanfoWorker {
       return;
     }
 
+    // 2. Start automatic lease renewal while handler executes
+    const abortController = new AbortController();
+    let renewTimer: NodeJS.Timeout | null = null;
+    if (this.autoRenewLease) {
+      const renewIntervalMs = Math.max(200, Math.floor(claimed.leaseDurationMs / 3));
+      renewTimer = setInterval(() => {
+        void db
+          .update(jobs)
+          .set({
+            leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(jobs.id, claimed.id),
+              eq(jobs.attempt, claimed.attempt),
+              eq(jobs.state, 'active'),
+              eq(jobs.leasedBy, this.workerId),
+            ),
+          )
+          .returning({ id: jobs.id })
+          .then((rows) => {
+            if (rows.length === 0) {
+              console.warn(
+                `[danfo:worker:${this.workerId}] Lost lease for job ${claimed.id} (attempt #${claimed.attempt}); aborting handler`,
+              );
+              abortController.abort(new Error('Job lease lost'));
+              if (renewTimer) {
+                clearInterval(renewTimer);
+                renewTimer = null;
+              }
+            }
+          })
+          .catch((err) => {
+            console.error(
+              `[danfo:worker:${this.workerId}] Lease renewal failed for job ${claimed.id}:`,
+              err,
+            );
+          });
+      }, renewIntervalMs);
+    }
+
     try {
       const result = await this.handler({
         id: claimed.id,
@@ -149,31 +200,47 @@ export class DanfoWorker {
         name: claimed.name,
         payload: claimed.payload,
         attempt: claimed.attempt,
+        maxAttempts: claimed.maxAttempts,
+        signal: abortController.signal,
       });
 
-      // Fenced write by attempt # so stale workers can never overwrite newer state
-      await db.transaction(async (tx) => {
-        await tx
+      if (renewTimer) {
+        clearInterval(renewTimer);
+        renewTimer = null;
+      }
+
+      // 3. Fenced completion write: rejected if attempt # or lease owner changed
+      const accepted = await db.transaction(async (tx) => {
+        const now = new Date();
+        const updated = await tx
           .update(jobs)
           .set({
             state: 'completed',
             result: result ?? null,
-            completedAt: new Date(),
-            updatedAt: new Date(),
+            leasedBy: null,
+            leaseExpiresAt: null,
+            completedAt: now,
+            updatedAt: now,
           })
           .where(
             and(
               eq(jobs.id, claimed.id),
               eq(jobs.attempt, claimed.attempt),
               eq(jobs.state, 'active'),
+              eq(jobs.leasedBy, this.workerId),
             ),
-          );
+          )
+          .returning({ id: jobs.id });
+
+        if (updated.length === 0) {
+          return false;
+        }
 
         await tx
           .update(jobAttempts)
           .set({
             status: 'completed',
-            finishedAt: new Date(),
+            finishedAt: now,
           })
           .where(
             and(
@@ -181,38 +248,67 @@ export class DanfoWorker {
               eq(jobAttempts.attemptNumber, claimed.attempt),
             ),
           );
+
+        return true;
       });
 
       channel.ack(msg);
-      console.log(
-        `[danfo:worker:${this.workerId}] Completed job ${claimed.id} (${claimed.name}, attempt #${claimed.attempt})`,
-      );
+      if (accepted) {
+        console.log(
+          `[danfo:worker:${this.workerId}] Completed job ${claimed.id} (${claimed.name}, attempt #${claimed.attempt})`,
+        );
+      } else {
+        console.warn(
+          `[danfo:worker:${this.workerId}] Fenced out: late completion rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
+        );
+      }
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      if (renewTimer) {
+        clearInterval(renewTimer);
+        renewTimer = null;
+      }
 
-      // Phase 1: no retries yet -> mark job dead and record attempt error
-      await db.transaction(async (tx) => {
-        await tx
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const willRetry = claimed.attempt < claimed.maxAttempts;
+      const backoffMs = willRetry
+        ? computeBackoffMs(claimed.attempt, claimed.backoffBaseMs)
+        : 0;
+
+      // 4. Fenced failure write: schedule retry with backoff OR move to dead (DLQ)
+      const accepted = await db.transaction(async (tx) => {
+        const now = new Date();
+        const nextRunAt = willRetry ? new Date(now.getTime() + backoffMs) : undefined;
+
+        const updated = await tx
           .update(jobs)
           .set({
-            state: 'dead',
+            state: willRetry ? 'scheduled' : 'dead',
+            ...(nextRunAt ? { runAt: nextRunAt } : {}),
+            leasedBy: null,
+            leaseExpiresAt: null,
             lastError: errorMessage,
-            updatedAt: new Date(),
+            updatedAt: now,
           })
           .where(
             and(
               eq(jobs.id, claimed.id),
               eq(jobs.attempt, claimed.attempt),
               eq(jobs.state, 'active'),
+              eq(jobs.leasedBy, this.workerId),
             ),
-          );
+          )
+          .returning({ id: jobs.id });
+
+        if (updated.length === 0) {
+          return false;
+        }
 
         await tx
           .update(jobAttempts)
           .set({
             status: 'failed',
             error: errorMessage,
-            finishedAt: new Date(),
+            finishedAt: now,
           })
           .where(
             and(
@@ -220,12 +316,24 @@ export class DanfoWorker {
               eq(jobAttempts.attemptNumber, claimed.attempt),
             ),
           );
+
+        return true;
       });
 
       channel.ack(msg);
-      console.error(
-        `[danfo:worker:${this.workerId}] Job ${claimed.id} failed (attempt #${claimed.attempt}): ${errorMessage}`,
-      );
+      if (!accepted) {
+        console.warn(
+          `[danfo:worker:${this.workerId}] Fenced out: late failure rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
+        );
+      } else if (willRetry) {
+        console.warn(
+          `[danfo:worker:${this.workerId}] Job ${claimed.id} failed (attempt #${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> retrying in ${backoffMs}ms`,
+        );
+      } else {
+        console.error(
+          `[danfo:worker:${this.workerId}] Job ${claimed.id} exhausted attempts (#${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> dead (DLQ)`,
+        );
+      }
     }
   }
 }

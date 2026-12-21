@@ -1,5 +1,10 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { desc, eq, sql } from 'drizzle-orm';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   DEFAULT_QUEUE,
   jobAttempts,
@@ -9,9 +14,10 @@ import {
   type DanfoDb,
   type JobAttemptRow,
   type JobRow,
+  type JobState,
 } from '@danfo/shared';
 import { DANFO_DB } from '../db/db.module.js';
-import type { CreateJobDto } from './dto/create-job.dto.js';
+import type { CreateJobDto, ReplayJobDto } from './dto/create-job.dto.js';
 
 export interface CreateJobResult {
   job: JobRow;
@@ -23,6 +29,12 @@ export interface JobWithAttempts {
   attempts: JobAttemptRow[];
 }
 
+export interface ListJobsOptions {
+  state?: JobState;
+  queue?: string;
+  limit?: number;
+}
+
 @Injectable()
 export class JobsService {
   constructor(@Inject(DANFO_DB) private readonly db: DanfoDb) {}
@@ -30,6 +42,9 @@ export class JobsService {
   async createJob(dto: CreateJobDto): Promise<CreateJobResult> {
     const queue = dto.queue ?? DEFAULT_QUEUE;
     const priority = dto.priority ?? 'default';
+    const maxAttempts = dto.maxAttempts ?? 3;
+    const backoffBaseMs = dto.backoffBaseMs ?? 1_000;
+    const leaseDurationMs = dto.leaseDurationMs ?? 30_000;
 
     return this.db.transaction(async (tx) => {
       if (dto.idempotencyKey) {
@@ -42,7 +57,9 @@ export class JobsService {
             priority,
             state: 'queued',
             idempotencyKey: dto.idempotencyKey,
-            maxAttempts: 1,
+            maxAttempts,
+            backoffBaseMs,
+            leaseDurationMs,
           })
           .onConflictDoNothing({
             target: jobs.idempotencyKey,
@@ -87,7 +104,9 @@ export class JobsService {
           payload: dto.payload,
           priority,
           state: 'queued',
-          maxAttempts: 1,
+          maxAttempts,
+          backoffBaseMs,
+          leaseDurationMs,
         })
         .returning();
 
@@ -121,5 +140,91 @@ export class JobsService {
       .orderBy(desc(jobAttempts.attemptNumber));
 
     return { job, attempts };
+  }
+
+  async listJobs(options: ListJobsOptions = {}): Promise<JobWithAttempts[]> {
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+    const conditions = [];
+
+    if (options.state) {
+      conditions.push(eq(jobs.state, options.state));
+    }
+    if (options.queue) {
+      conditions.push(eq(jobs.queue, options.queue));
+    }
+
+    const rows = await this.db
+      .select()
+      .from(jobs)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(jobs.updatedAt))
+      .limit(limit);
+
+    if (rows.length === 0) {
+      return [];
+    }
+
+    const jobIds = rows.map((r) => r.id);
+    const allAttempts = await this.db
+      .select()
+      .from(jobAttempts)
+      .where(inArray(jobAttempts.jobId, jobIds))
+      .orderBy(desc(jobAttempts.attemptNumber));
+
+    const attemptsByJob = new Map<string, JobAttemptRow[]>();
+    for (const attempt of allAttempts) {
+      const list = attemptsByJob.get(attempt.jobId) ?? [];
+      list.push(attempt);
+      attemptsByJob.set(attempt.jobId, list);
+    }
+
+    return rows.map((job) => ({
+      job,
+      attempts: attemptsByJob.get(job.id) ?? [],
+    }));
+  }
+
+  /**
+   * Replays a dead (DLQ) job by moving it back to `scheduled` (runAt = NOW())
+   * and increasing `maxAttempts` while preserving monotonic `attempt` numbers
+   * for fencing and keeping full attempt error history intact.
+   */
+  async replayJob(id: string, dto: ReplayJobDto = {}): Promise<JobRow> {
+    const additionalAttempts = dto.additionalAttempts ?? 1;
+
+    return this.db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(jobs)
+        .where(eq(jobs.id, id))
+        .for('update')
+        .limit(1);
+
+      if (!existing) {
+        throw new NotFoundException(`Job ${id} not found`);
+      }
+
+      if (existing.state !== 'dead') {
+        throw new ConflictException(
+          `Job ${id} cannot be replayed because its state is "${existing.state}" (expected "dead")`,
+        );
+      }
+
+      const now = new Date();
+      const [replayed] = await tx
+        .update(jobs)
+        .set({
+          state: 'scheduled',
+          runAt: now,
+          maxAttempts: existing.attempt + additionalAttempts,
+          leasedBy: null,
+          leaseExpiresAt: null,
+          updatedAt: now,
+        })
+        .where(and(eq(jobs.id, id), eq(jobs.state, 'dead')))
+        .returning();
+
+      return replayed;
+    });
   }
 }

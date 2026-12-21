@@ -13,6 +13,13 @@ export interface CreateJobRequest {
   payload: Record<string, unknown>;
   priority?: PriorityBand;
   idempotencyKey?: string;
+  maxAttempts?: number;
+  backoffBaseMs?: number;
+  leaseDurationMs?: number;
+}
+
+export interface ReplayJobRequest {
+  additionalAttempts?: number;
 }
 
 export interface JobRecord {
@@ -25,6 +32,10 @@ export interface JobRecord {
   idempotencyKey: string | null;
   attempt: number;
   maxAttempts: number;
+  leasedBy: string | null;
+  leaseExpiresAt: string | null;
+  leaseDurationMs: number;
+  backoffBaseMs: number;
   runAt: string;
   result: Record<string, unknown> | null;
   lastError: string | null;

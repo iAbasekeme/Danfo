@@ -24,7 +24,11 @@ export const jobs = pgTable(
     priority: text('priority').$type<PriorityBand>().notNull().default('default'),
     idempotencyKey: text('idempotency_key'),
     attempt: integer('attempt').notNull().default(0),
-    maxAttempts: integer('max_attempts').notNull().default(1),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    leasedBy: text('leased_by'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    leaseDurationMs: integer('lease_duration_ms').notNull().default(30_000),
+    backoffBaseMs: integer('backoff_base_ms').notNull().default(1_000),
     runAt: timestamp('run_at', { withTimezone: true }).notNull().defaultNow(),
     result: jsonb('result').$type<Record<string, unknown> | null>(),
     lastError: text('last_error'),
@@ -38,6 +42,12 @@ export const jobs = pgTable(
       .where(sql`${table.idempotencyKey} IS NOT NULL`),
     index('jobs_state_run_at_idx').on(table.state, table.runAt),
     index('jobs_queue_state_idx').on(table.queue, table.state),
+    index('jobs_active_lease_expires_idx')
+      .on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'active' AND ${table.leaseExpiresAt} IS NOT NULL`),
+    index('jobs_scheduled_run_at_idx')
+      .on(table.runAt)
+      .where(sql`${table.state} = 'scheduled'`),
   ],
 );
 

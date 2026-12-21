@@ -1,10 +1,13 @@
 import {
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsObject,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
+  Min,
 } from 'class-validator';
 import { PRIORITY_BANDS, type PriorityBand } from '@danfo/shared';
 
@@ -32,4 +35,30 @@ export class CreateJobDto {
   @IsNotEmpty()
   @MaxLength(255)
   idempotencyKey?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  maxAttempts?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(50)
+  @Max(300_000)
+  backoffBaseMs?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(500)
+  @Max(3_600_000)
+  leaseDurationMs?: number;
+}
+
+export class ReplayJobDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  additionalAttempts?: number;
 }

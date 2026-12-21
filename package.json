@@ -15,6 +15,7 @@
     "dev:api": "pnpm --filter @danfo/api dev",
     "dev:scheduler": "pnpm --filter @danfo/scheduler dev",
     "demo": "pnpm --filter @danfo/flyrinzo-demo start",
+    "demo:phase2": "pnpm --filter @danfo/flyrinzo-demo start:phase2",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
     "infra:logs": "docker compose logs -f"

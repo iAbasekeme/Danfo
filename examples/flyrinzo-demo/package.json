@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "start": "tsx src/demo.ts"
+    "start": "tsx src/demo.ts",
+    "start:phase2": "tsx src/phase2-demo.ts"
   },
   "dependencies": {
     "@danfo/sdk": "workspace:*"
