@@ -16,10 +16,35 @@ export interface CreateJobRequest {
   maxAttempts?: number;
   backoffBaseMs?: number;
   leaseDurationMs?: number;
+  /** Delay execution by N milliseconds from now. */
+  delayMs?: number;
+  /** Schedule execution at a specific ISO-8601 timestamp. */
+  runAt?: string;
 }
 
 export interface ReplayJobRequest {
   additionalAttempts?: number;
+}
+
+export interface CreateScheduleRequest {
+  name: string;
+  queue?: string;
+  jobName: string;
+  payload: Record<string, unknown>;
+  cronExpr: string;
+  timezone?: string;
+  priority?: PriorityBand;
+  maxAttempts?: number;
+  backoffBaseMs?: number;
+  leaseDurationMs?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateScheduleRequest {
+  cronExpr?: string;
+  timezone?: string;
+  payload?: Record<string, unknown>;
+  enabled?: boolean;
 }
 
 export interface JobRecord {
@@ -42,4 +67,23 @@ export interface JobRecord {
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  queue: string;
+  jobName: string;
+  payload: Record<string, unknown>;
+  cronExpr: string;
+  timezone: string;
+  priority: PriorityBand;
+  maxAttempts: number;
+  backoffBaseMs: number;
+  leaseDurationMs: number;
+  enabled: boolean;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
