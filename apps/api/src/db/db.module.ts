@@ -16,7 +16,7 @@ export const DANFO_DB = Symbol('DANFO_DB');
       provide: DANFO_DB_HANDLE,
       useFactory: (): DbHandle => {
         const databaseUrl =
-          process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5432/danfo';
+          process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
         return createDb(databaseUrl);
       },
     },

@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: danfo
       POSTGRES_DB: danfo
     ports:
-      - "5432:5432"
+      - "${DANFO_PG_PORT:-5439}:5432"
     volumes:
       - danfo_pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -37,7 +37,7 @@ services:
     image: redis:7-alpine
     container_name: danfo-redis
     ports:
-      - "6379:6379"
+      - "${DANFO_REDIS_PORT:-6389}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

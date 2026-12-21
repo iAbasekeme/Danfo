@@ -3,7 +3,7 @@ import { DanfoClient, DanfoWorker } from '@danfo/sdk';
 const apiUrl = process.env.API_URL ?? 'http://localhost:3000';
 const rabbitUrl = process.env.RABBITMQ_URL ?? 'amqp://danfo:danfo@localhost:5672';
 const databaseUrl =
-  process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5432/danfo';
+  process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

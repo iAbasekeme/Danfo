@@ -3,7 +3,7 @@ import { OutboxRelay } from './outbox-relay.js';
 
 async function main() {
   const databaseUrl =
-    process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5432/danfo';
+    process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
   const rabbitUrl =
     process.env.RABBITMQ_URL ?? 'amqp://danfo:danfo@localhost:5672';
   const pollIntervalMs = Number(process.env.OUTBOX_POLL_INTERVAL_MS ?? 250);

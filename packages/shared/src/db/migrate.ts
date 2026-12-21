@@ -8,7 +8,7 @@ const migrationsFolder = path.resolve(__dirname, '../../drizzle');
 
 async function main() {
   const databaseUrl =
-    process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5432/danfo';
+    process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
 
   const { db, close } = createDb(databaseUrl);
   try {
