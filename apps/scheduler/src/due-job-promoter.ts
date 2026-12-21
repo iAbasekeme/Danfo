@@ -103,6 +103,7 @@ export class DueJobPromoter {
             queue: job.queue,
             name: job.name,
             priority: job.priority,
+            traceparent: job.traceparent,
           },
         })),
       );

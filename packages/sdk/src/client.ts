@@ -7,6 +7,7 @@ import type {
   ReplayJobRequest,
   ScheduleRecord,
   UpdateScheduleRequest,
+  WorkerHealthRecord,
 } from '@danfo/shared';
 
 export interface DanfoClientOptions {
@@ -24,6 +25,7 @@ export interface AddJobOptions {
   leaseDurationMs?: number;
   delayMs?: number;
   runAt?: string | Date;
+  traceparent?: string;
 }
 
 export interface AddJobResponse {
@@ -69,6 +71,43 @@ export interface ListSchedulesResponse {
   items: ScheduleRecord[];
 }
 
+export interface WorkerHealthResponse {
+  workers: WorkerHealthRecord[];
+  totalHealthy: number;
+}
+
+export interface QueueLagMetrics {
+  queue: string;
+  counts: {
+    scheduled: number;
+    queued: number;
+    active: number;
+    completed: number;
+    dead: number;
+  };
+  oldestQueuedAgeMs: number | null;
+  oldestDueScheduledLagMs: number | null;
+}
+
+export interface QueueMetricsResponse {
+  queues: QueueLagMetrics[];
+  outbox: {
+    unpublishedCount: number;
+    oldestUnpublishedAgeMs: number | null;
+  };
+}
+
+export interface OverviewMetricsResponse {
+  timestamp: string;
+  schedulerLeader: string | null;
+  workers: WorkerHealthResponse;
+  queues: QueueLagMetrics[];
+  outbox: {
+    unpublishedCount: number;
+    oldestUnpublishedAgeMs: number | null;
+  };
+}
+
 export class DanfoQueue {
   constructor(
     private readonly client: DanfoClient,
@@ -80,24 +119,27 @@ export class DanfoQueue {
     payload: Record<string, unknown>,
     options: AddJobOptions = {},
   ): Promise<AddJobResponse> {
-    return this.client.createJob({
-      queue: this.queueName,
-      name,
-      payload,
-      priority: options.priority,
-      tenantId: options.tenantId,
-      concurrencyKey: options.concurrencyKey,
-      concurrencyLimit: options.concurrencyLimit,
-      idempotencyKey: options.idempotencyKey,
-      maxAttempts: options.maxAttempts,
-      backoffBaseMs: options.backoffBaseMs,
-      leaseDurationMs: options.leaseDurationMs,
-      delayMs: options.delayMs,
-      runAt:
-        options.runAt instanceof Date
-          ? options.runAt.toISOString()
-          : options.runAt,
-    });
+    return this.client.createJob(
+      {
+        queue: this.queueName,
+        name,
+        payload,
+        priority: options.priority,
+        tenantId: options.tenantId,
+        concurrencyKey: options.concurrencyKey,
+        concurrencyLimit: options.concurrencyLimit,
+        idempotencyKey: options.idempotencyKey,
+        maxAttempts: options.maxAttempts,
+        backoffBaseMs: options.backoffBaseMs,
+        leaseDurationMs: options.leaseDurationMs,
+        delayMs: options.delayMs,
+        runAt:
+          options.runAt instanceof Date
+            ? options.runAt.toISOString()
+            : options.runAt,
+      },
+      options.traceparent,
+    );
   }
 }
 
@@ -112,10 +154,20 @@ export class DanfoClient {
     return new DanfoQueue(this, name);
   }
 
-  async createJob(request: CreateJobRequest): Promise<AddJobResponse> {
+  async createJob(
+    request: CreateJobRequest,
+    traceparent?: string,
+  ): Promise<AddJobResponse> {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    if (traceparent) {
+      headers.traceparent = traceparent;
+    }
+
     const res = await fetch(`${this.apiUrl}/jobs`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(request),
     });
 
@@ -242,5 +294,32 @@ export class DanfoClient {
         `Danfo API DELETE /schedules/${scheduleId} failed (${res.status}): ${body}`,
       );
     }
+  }
+
+  async getWorkerHealth(): Promise<WorkerHealthResponse> {
+    const res = await fetch(`${this.apiUrl}/metrics/workers`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Danfo API GET /metrics/workers failed (${res.status}): ${body}`);
+    }
+    return (await res.json()) as WorkerHealthResponse;
+  }
+
+  async getQueueMetrics(): Promise<QueueMetricsResponse> {
+    const res = await fetch(`${this.apiUrl}/metrics/queues`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Danfo API GET /metrics/queues failed (${res.status}): ${body}`);
+    }
+    return (await res.json()) as QueueMetricsResponse;
+  }
+
+  async getOverviewMetrics(): Promise<OverviewMetricsResponse> {
+    const res = await fetch(`${this.apiUrl}/metrics/overview`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Danfo API GET /metrics/overview failed (${res.status}): ${body}`);
+    }
+    return (await res.json()) as OverviewMetricsResponse;
   }
 }

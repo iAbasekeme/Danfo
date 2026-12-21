@@ -8,12 +8,20 @@ import {
   createDb,
   DEFAULT_PRIORITY_WEIGHTS,
   DEFAULT_QUEUE,
+  extractTraceparent,
+  getTracer,
+  initTracing,
+  injectTraceparent,
   jobAttempts,
   jobs,
+  parseTraceId,
   PRIORITY_BANDS,
   rabbitQueueName,
   RedisRateLimiter,
   RedisSemaphore,
+  SpanKind,
+  withSpan,
+  WorkerHeartbeatRegistry,
   type DbHandle,
   type OutboxJobEnvelope,
   type PriorityBand,
@@ -29,6 +37,8 @@ export interface WorkerJobContext {
   payload: Record<string, unknown>;
   attempt: number;
   maxAttempts: number;
+  traceId: string | null;
+  traceparent: string | null;
   signal: AbortSignal;
 }
 
@@ -56,6 +66,10 @@ export interface DanfoWorkerOptions {
   workerId?: string;
   /** Renew job lease automatically while handler runs (default: true). */
   autoRenewLease?: boolean;
+  /** Worker heartbeat interval in ms when redisUrl is provided (default: 5000). */
+  heartbeatIntervalMs?: number;
+  /** Worker heartbeat TTL in ms (default: 15000). */
+  heartbeatTtlMs?: number;
   handler: JobHandler;
 }
 
@@ -67,6 +81,8 @@ export class DanfoWorker {
   private readonly concurrency: number;
   private readonly workerId: string;
   private readonly autoRenewLease: boolean;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTtlMs: number;
   private readonly tenantRateLimit?: TenantRateLimitConfig;
   private readonly handler: JobHandler;
   private readonly weightSchedule: PriorityBand[];
@@ -75,6 +91,11 @@ export class DanfoWorker {
   private redis: Redis | null = null;
   private semaphore: RedisSemaphore | null = null;
   private rateLimiter: RedisRateLimiter | null = null;
+  private heartbeats: WorkerHeartbeatRegistry | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private startedAtIso = new Date().toISOString();
+  private processedCount = 0;
+  private failedCount = 0;
   private connection: ChannelModel | null = null;
   private channel: Channel | null = null;
   private readonly consumerTags: string[] = [];
@@ -97,6 +118,8 @@ export class DanfoWorker {
     this.workerId =
       options.workerId ?? `${os.hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
     this.autoRenewLease = options.autoRenewLease ?? true;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
+    this.heartbeatTtlMs = options.heartbeatTtlMs ?? 15_000;
     this.tenantRateLimit = options.tenantRateLimit;
     this.handler = options.handler;
 
@@ -114,7 +137,9 @@ export class DanfoWorker {
   }
 
   async start(): Promise<void> {
+    initTracing({ serviceName: `danfo-worker-${this.queue}` });
     this.stopping = false;
+    this.startedAtIso = new Date().toISOString();
     this.dbHandle = createDb(this.databaseUrl);
     if (this.redisUrl) {
       this.redis = new Redis(this.redisUrl, {
@@ -123,6 +148,13 @@ export class DanfoWorker {
       });
       this.semaphore = new RedisSemaphore(this.redis);
       this.rateLimiter = new RedisRateLimiter(this.redis);
+      this.heartbeats = new WorkerHeartbeatRegistry(this.redis);
+      await this.publishHeartbeat();
+      this.heartbeatTimer = setInterval(() => {
+        void this.publishHeartbeat().catch((err) => {
+          console.error(`[danfo:worker:${this.workerId}] Heartbeat failed:`, err);
+        });
+      }, this.heartbeatIntervalMs);
     }
 
     this.connection = await amqp.connect(this.rabbitUrl);
@@ -153,6 +185,13 @@ export class DanfoWorker {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.heartbeats) {
+      await this.heartbeats.remove(this.workerId).catch(() => {});
+    }
     if (this.channel) {
       for (const tag of this.consumerTags) {
         try {
@@ -189,8 +228,28 @@ export class DanfoWorker {
     this.redis = null;
     this.semaphore = null;
     this.rateLimiter = null;
+    this.heartbeats = null;
     this.dbHandle = null;
     console.log(`[danfo:worker:${this.workerId}] Stopped.`);
+  }
+
+  private async publishHeartbeat(): Promise<void> {
+    if (!this.heartbeats) return;
+    await this.heartbeats.publish(
+      {
+        workerId: this.workerId,
+        queue: this.queue,
+        hostname: os.hostname(),
+        pid: process.pid,
+        concurrency: this.concurrency,
+        inFlight: this.inFlight,
+        processedCount: this.processedCount,
+        failedCount: this.failedCount,
+        startedAt: this.startedAtIso,
+        lastHeartbeatAt: new Date().toISOString(),
+      },
+      this.heartbeatTtlMs,
+    );
   }
 
   private pickNextMessage(): ConsumeMessage | null {
@@ -390,18 +449,47 @@ export class DanfoWorker {
       }
 
       try {
-        const result = await this.handler({
-          id: claimed.id,
-          queue: claimed.queue,
-          name: claimed.name,
-          priority: claimed.priority,
-          tenantId: claimed.tenantId,
-          concurrencyKey: claimed.concurrencyKey,
-          payload: claimed.payload,
-          attempt: claimed.attempt,
-          maxAttempts: claimed.maxAttempts,
-          signal: abortController.signal,
-        });
+        const headerTraceparent =
+          typeof msg.properties.headers?.traceparent === 'string'
+            ? msg.properties.headers.traceparent
+            : null;
+        const parentTraceparent =
+          headerTraceparent ?? envelope.traceparent ?? claimed.traceparent ?? null;
+        const tracer = getTracer('danfo-worker');
+
+        const result = await withSpan(
+          tracer,
+          'danfo.worker.execute_job',
+          {
+            kind: SpanKind.CONSUMER,
+            parentContext: extractTraceparent(parentTraceparent),
+            attributes: {
+              'danfo.job.id': claimed.id,
+              'danfo.job.queue': claimed.queue,
+              'danfo.job.name': claimed.name,
+              'danfo.job.priority': claimed.priority,
+              'danfo.job.attempt': claimed.attempt,
+              'danfo.worker.id': this.workerId,
+            },
+          },
+          async () => {
+            const activeTraceparent = injectTraceparent() ?? parentTraceparent;
+            return this.handler({
+              id: claimed.id,
+              queue: claimed.queue,
+              name: claimed.name,
+              priority: claimed.priority,
+              tenantId: claimed.tenantId,
+              concurrencyKey: claimed.concurrencyKey,
+              payload: claimed.payload,
+              attempt: claimed.attempt,
+              maxAttempts: claimed.maxAttempts,
+              traceId: parseTraceId(activeTraceparent),
+              traceparent: activeTraceparent,
+              signal: abortController.signal,
+            });
+          },
+        );
 
         if (renewTimer) {
           clearInterval(renewTimer);
@@ -453,6 +541,7 @@ export class DanfoWorker {
 
         channel.ack(msg);
         if (accepted) {
+          this.processedCount++;
           console.log(
             `[danfo:worker:${this.workerId}] Completed job ${claimed.id} (${claimed.name}, priority=${claimed.priority}, attempt #${claimed.attempt})`,
           );
@@ -462,6 +551,7 @@ export class DanfoWorker {
           );
         }
       } catch (err) {
+        this.failedCount++;
         if (renewTimer) {
           clearInterval(renewTimer);
           renewTimer = null;

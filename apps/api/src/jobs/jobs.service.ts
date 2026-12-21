@@ -8,10 +8,15 @@ import {
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   DEFAULT_QUEUE,
+  extractTraceparent,
+  getTracer,
+  injectTraceparent,
   jobAttempts,
   jobs,
   outboxEvents,
   rabbitQueueName,
+  SpanKind,
+  withSpan,
   type DanfoDb,
   type JobAttemptRow,
   type JobRow,
@@ -40,7 +45,10 @@ export interface ListJobsOptions {
 export class JobsService {
   constructor(@Inject(DANFO_DB) private readonly db: DanfoDb) {}
 
-  async createJob(dto: CreateJobDto): Promise<CreateJobResult> {
+  async createJob(
+    dto: CreateJobDto,
+    incomingTraceparent?: string,
+  ): Promise<CreateJobResult> {
     if (dto.delayMs !== undefined && dto.runAt !== undefined) {
       throw new BadRequestException('Provide either delayMs or runAt, not both');
     }
@@ -61,97 +69,124 @@ export class JobsService {
 
     const isDelayed = runAt.getTime() > now.getTime();
     const initialState = isDelayed ? 'scheduled' : 'queued';
+    const tracer = getTracer('danfo-api');
 
-    return this.db.transaction(async (tx) => {
-      if (dto.idempotencyKey) {
-        const [inserted] = await tx
-          .insert(jobs)
-          .values({
-            queue,
-            name: dto.name,
-            payload: dto.payload,
-            priority,
-            tenantId: dto.tenantId ?? null,
-            concurrencyKey: dto.concurrencyKey ?? null,
-            concurrencyLimit: dto.concurrencyLimit ?? null,
-            state: initialState,
-            runAt,
-            idempotencyKey: dto.idempotencyKey,
-            maxAttempts,
-            backoffBaseMs,
-            leaseDurationMs,
-          })
-          .onConflictDoNothing({
-            target: jobs.idempotencyKey,
-            where: sql`${jobs.idempotencyKey} IS NOT NULL`,
-          })
-          .returning();
+    return withSpan(
+      tracer,
+      'danfo.api.create_job',
+      {
+        kind: SpanKind.SERVER,
+        parentContext: extractTraceparent(incomingTraceparent),
+        attributes: {
+          'danfo.job.queue': queue,
+          'danfo.job.name': dto.name,
+          'danfo.job.priority': priority,
+          'danfo.job.delayed': isDelayed,
+        },
+      },
+      async (span) => {
+        const traceparent = injectTraceparent();
 
-        if (!inserted) {
-          const [existing] = await tx
-            .select()
-            .from(jobs)
-            .where(eq(jobs.idempotencyKey, dto.idempotencyKey))
-            .limit(1);
+        const result = await this.db.transaction(async (tx) => {
+          if (dto.idempotencyKey) {
+            const [inserted] = await tx
+              .insert(jobs)
+              .values({
+                queue,
+                name: dto.name,
+                payload: dto.payload,
+                priority,
+                tenantId: dto.tenantId ?? null,
+                concurrencyKey: dto.concurrencyKey ?? null,
+                concurrencyLimit: dto.concurrencyLimit ?? null,
+                state: initialState,
+                runAt,
+                idempotencyKey: dto.idempotencyKey,
+                traceparent,
+                maxAttempts,
+                backoffBaseMs,
+                leaseDurationMs,
+              })
+              .onConflictDoNothing({
+                target: jobs.idempotencyKey,
+                where: sql`${jobs.idempotencyKey} IS NOT NULL`,
+              })
+              .returning();
 
-          if (!existing) {
-            throw new Error('Failed to load existing job after idempotency conflict');
+            if (!inserted) {
+              const [existing] = await tx
+                .select()
+                .from(jobs)
+                .where(eq(jobs.idempotencyKey, dto.idempotencyKey))
+                .limit(1);
+
+              if (!existing) {
+                throw new Error('Failed to load existing job after idempotency conflict');
+              }
+
+              return { job: existing, deduplicated: true };
+            }
+
+            if (!isDelayed) {
+              await tx.insert(outboxEvents).values({
+                jobId: inserted.id,
+                queue: inserted.queue,
+                routingKey: rabbitQueueName(inserted.queue, inserted.priority),
+                payload: {
+                  jobId: inserted.id,
+                  queue: inserted.queue,
+                  name: inserted.name,
+                  priority: inserted.priority,
+                  traceparent,
+                },
+              });
+            }
+
+            return { job: inserted, deduplicated: false };
           }
 
-          return { job: existing, deduplicated: true };
-        }
+          const [inserted] = await tx
+            .insert(jobs)
+            .values({
+              queue,
+              name: dto.name,
+              payload: dto.payload,
+              priority,
+              tenantId: dto.tenantId ?? null,
+              concurrencyKey: dto.concurrencyKey ?? null,
+              concurrencyLimit: dto.concurrencyLimit ?? null,
+              state: initialState,
+              runAt,
+              traceparent,
+              maxAttempts,
+              backoffBaseMs,
+              leaseDurationMs,
+            })
+            .returning();
 
-        if (!isDelayed) {
-          await tx.insert(outboxEvents).values({
-            jobId: inserted.id,
-            queue: inserted.queue,
-            routingKey: rabbitQueueName(inserted.queue, inserted.priority),
-            payload: {
+          if (!isDelayed) {
+            await tx.insert(outboxEvents).values({
               jobId: inserted.id,
               queue: inserted.queue,
-              name: inserted.name,
-              priority: inserted.priority,
-            },
-          });
-        }
+              routingKey: rabbitQueueName(inserted.queue, inserted.priority),
+              payload: {
+                jobId: inserted.id,
+                queue: inserted.queue,
+                name: inserted.name,
+                priority: inserted.priority,
+                traceparent,
+              },
+            });
+          }
 
-        return { job: inserted, deduplicated: false };
-      }
-
-      const [inserted] = await tx
-        .insert(jobs)
-        .values({
-          queue,
-          name: dto.name,
-          payload: dto.payload,
-          priority,
-          tenantId: dto.tenantId ?? null,
-          concurrencyKey: dto.concurrencyKey ?? null,
-          concurrencyLimit: dto.concurrencyLimit ?? null,
-          state: initialState,
-          runAt,
-          maxAttempts,
-          backoffBaseMs,
-          leaseDurationMs,
-        })
-        .returning();
-
-      if (!isDelayed) {
-        await tx.insert(outboxEvents).values({
-          jobId: inserted.id,
-          queue: inserted.queue,
-          routingKey: rabbitQueueName(inserted.queue, inserted.priority),
-          payload: {
-            jobId: inserted.id,
-            queue: inserted.queue,
-            name: inserted.name,
-            priority: inserted.priority,
-          },
+          return { job: inserted, deduplicated: false };
         });
-      }
 
-      return { job: inserted, deduplicated: false };
-    });
+        span.setAttribute('danfo.job.id', result.job.id);
+        span.setAttribute('danfo.job.deduplicated', result.deduplicated);
+        return result;
+      },
+    );
   }
 
   async getJob(id: string): Promise<JobWithAttempts> {

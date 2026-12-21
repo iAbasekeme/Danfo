@@ -2,9 +2,14 @@ import amqp, { type ChannelModel, type ConfirmChannel } from 'amqplib';
 import { asc, inArray, isNull } from 'drizzle-orm';
 import {
   DEFAULT_QUEUE,
+  extractTraceparent,
+  getTracer,
+  injectTraceparent,
   outboxEvents,
   PRIORITY_BANDS,
   rabbitQueueName,
+  SpanKind,
+  withSpan,
   type DanfoDb,
 } from '@danfo/shared';
 
@@ -114,14 +119,40 @@ export class OutboxRelay {
         return 0;
       }
 
+      const tracer = getTracer('danfo-scheduler');
       for (const event of pending) {
         await this.ensureQueue(event.routingKey);
-        const body = Buffer.from(JSON.stringify(event.payload));
-        channel.sendToQueue(event.routingKey, body, {
-          persistent: true,
-          contentType: 'application/json',
-          messageId: String(event.id),
-        });
+        await withSpan(
+          tracer,
+          'danfo.scheduler.relay_outbox',
+          {
+            kind: SpanKind.PRODUCER,
+            parentContext: extractTraceparent(event.payload.traceparent),
+            attributes: {
+              'danfo.job.id': event.jobId,
+              'danfo.job.queue': event.queue,
+              'danfo.job.priority': event.payload.priority,
+              'messaging.destination.name': event.routingKey,
+            },
+          },
+          async () => {
+            const propagatedTraceparent = injectTraceparent();
+            const body = Buffer.from(
+              JSON.stringify({
+                ...event.payload,
+                traceparent: propagatedTraceparent ?? event.payload.traceparent ?? null,
+              }),
+            );
+            channel.sendToQueue(event.routingKey, body, {
+              persistent: true,
+              contentType: 'application/json',
+              messageId: String(event.id),
+              headers: propagatedTraceparent
+                ? { traceparent: propagatedTraceparent }
+                : undefined,
+            });
+          },
+        );
       }
 
       await channel.waitForConfirms();

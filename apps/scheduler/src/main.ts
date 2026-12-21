@@ -1,4 +1,4 @@
-import { createDb } from '@danfo/shared';
+import { createDb, initTracing, shutdownTracing } from '@danfo/shared';
 import { CronDispatcher } from './cron-dispatcher.js';
 import { DueJobPromoter } from './due-job-promoter.js';
 import { LeaseReaper } from './lease-reaper.js';
@@ -6,6 +6,8 @@ import { RedisLeaderElection } from './leader-election.js';
 import { OutboxRelay } from './outbox-relay.js';
 
 async function main() {
+  initTracing({ serviceName: 'danfo-scheduler' });
+
   const databaseUrl =
     process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
   const rabbitUrl =
@@ -71,6 +73,7 @@ async function main() {
     );
     await election.stop();
     await dbHandle.close();
+    await shutdownTracing();
     process.exit(0);
   };
 

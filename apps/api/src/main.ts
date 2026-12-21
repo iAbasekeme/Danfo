@@ -1,9 +1,12 @@
 import 'reflect-metadata';
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { initTracing } from '@danfo/shared';
 import { AppModule } from './app.module.js';
 
 async function bootstrap() {
+  initTracing({ serviceName: 'danfo-api' });
+
   const app = await NestFactory.create(AppModule);
   app.useGlobalPipes(
     new ValidationPipe({

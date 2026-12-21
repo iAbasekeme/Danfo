@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
@@ -21,8 +22,11 @@ export class JobsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() dto: CreateJobDto) {
-    return this.jobsService.createJob(dto);
+  async create(
+    @Body() dto: CreateJobDto,
+    @Headers('traceparent') traceparent?: string,
+  ) {
+    return this.jobsService.createJob(dto, traceparent);
   }
 
   @Get()
