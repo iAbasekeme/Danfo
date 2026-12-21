@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import type { DanfoDb } from '@danfo/shared';
 import { DANFO_DB, DbModule } from './db/db.module.js';
 import { JobsModule } from './jobs/jobs.module.js';
+import { SchedulesModule } from './schedules/schedules.module.js';
 
 @Controller('health')
 class HealthController {
@@ -16,7 +17,7 @@ class HealthController {
 }
 
 @Module({
-  imports: [DbModule, JobsModule],
+  imports: [DbModule, JobsModule, SchedulesModule],
   controllers: [HealthController],
 })
 export class AppModule {}

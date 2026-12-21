@@ -1,6 +1,8 @@
 import { createDb } from '@danfo/shared';
+import { CronDispatcher } from './cron-dispatcher.js';
 import { DueJobPromoter } from './due-job-promoter.js';
 import { LeaseReaper } from './lease-reaper.js';
+import { RedisLeaderElection } from './leader-election.js';
 import { OutboxRelay } from './outbox-relay.js';
 
 async function main() {
@@ -8,11 +10,21 @@ async function main() {
     process.env.DATABASE_URL ?? 'postgres://danfo:danfo@localhost:5439/danfo';
   const rabbitUrl =
     process.env.RABBITMQ_URL ?? 'amqp://danfo:danfo@localhost:5672';
+  const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6389';
   const pollIntervalMs = Number(process.env.OUTBOX_POLL_INTERVAL_MS ?? 250);
   const batchSize = Number(process.env.OUTBOX_BATCH_SIZE ?? 50);
   const reaperIntervalMs = Number(process.env.REAPER_POLL_INTERVAL_MS ?? 500);
+  const cronIntervalMs = Number(process.env.CRON_POLL_INTERVAL_MS ?? 500);
+  const leaderTtlMs = Number(process.env.LEADER_TTL_MS ?? 10_000);
+  const instanceId = process.env.SCHEDULER_ID;
 
   const dbHandle = createDb(databaseUrl);
+
+  const cronDispatcher = new CronDispatcher({
+    db: dbHandle.db,
+    pollIntervalMs: cronIntervalMs,
+    batchSize,
+  });
 
   const promoter = new DueJobPromoter({
     db: dbHandle.db,
@@ -33,9 +45,31 @@ async function main() {
     batchSize,
   });
 
+  const election = new RedisLeaderElection({
+    redisUrl,
+    ttlMs: leaderTtlMs,
+    instanceId,
+    onAcquire: async () => {
+      cronDispatcher.start();
+      promoter.start();
+      reaper.start();
+      await relay.start();
+    },
+    onLose: async () => {
+      await Promise.all([
+        cronDispatcher.stop(),
+        promoter.stop(),
+        reaper.stop(),
+        relay.stop(),
+      ]);
+    },
+  });
+
   const shutdown = async (signal: string) => {
-    console.log(`[danfo:scheduler] Received ${signal}, shutting down...`);
-    await Promise.all([promoter.stop(), reaper.stop(), relay.stop()]);
+    console.log(
+      `[danfo:scheduler:${election.instanceId}] Received ${signal}, shutting down...`,
+    );
+    await election.stop();
     await dbHandle.close();
     process.exit(0);
   };
@@ -43,9 +77,7 @@ async function main() {
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
-  promoter.start();
-  reaper.start();
-  await relay.start();
+  election.start();
 }
 
 main().catch((err) => {

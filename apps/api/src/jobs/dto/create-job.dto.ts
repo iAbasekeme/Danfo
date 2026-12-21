@@ -1,4 +1,5 @@
 import {
+  IsDateString,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -53,6 +54,15 @@ export class CreateJobDto {
   @Min(500)
   @Max(3_600_000)
   leaseDurationMs?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  delayMs?: number;
+
+  @IsOptional()
+  @IsDateString()
+  runAt?: string;
 }
 
 export class ReplayJobDto {

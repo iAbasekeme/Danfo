@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Inject,
   Injectable,
@@ -40,11 +41,26 @@ export class JobsService {
   constructor(@Inject(DANFO_DB) private readonly db: DanfoDb) {}
 
   async createJob(dto: CreateJobDto): Promise<CreateJobResult> {
+    if (dto.delayMs !== undefined && dto.runAt !== undefined) {
+      throw new BadRequestException('Provide either delayMs or runAt, not both');
+    }
+
     const queue = dto.queue ?? DEFAULT_QUEUE;
     const priority = dto.priority ?? 'default';
     const maxAttempts = dto.maxAttempts ?? 3;
     const backoffBaseMs = dto.backoffBaseMs ?? 1_000;
     const leaseDurationMs = dto.leaseDurationMs ?? 30_000;
+
+    const now = new Date();
+    let runAt = now;
+    if (dto.delayMs !== undefined && dto.delayMs > 0) {
+      runAt = new Date(now.getTime() + dto.delayMs);
+    } else if (dto.runAt !== undefined) {
+      runAt = new Date(dto.runAt);
+    }
+
+    const isDelayed = runAt.getTime() > now.getTime();
+    const initialState = isDelayed ? 'scheduled' : 'queued';
 
     return this.db.transaction(async (tx) => {
       if (dto.idempotencyKey) {
@@ -55,7 +71,8 @@ export class JobsService {
             name: dto.name,
             payload: dto.payload,
             priority,
-            state: 'queued',
+            state: initialState,
+            runAt,
             idempotencyKey: dto.idempotencyKey,
             maxAttempts,
             backoffBaseMs,
@@ -81,17 +98,19 @@ export class JobsService {
           return { job: existing, deduplicated: true };
         }
 
-        await tx.insert(outboxEvents).values({
-          jobId: inserted.id,
-          queue: inserted.queue,
-          routingKey: rabbitQueueName(inserted.queue),
-          payload: {
+        if (!isDelayed) {
+          await tx.insert(outboxEvents).values({
             jobId: inserted.id,
             queue: inserted.queue,
-            name: inserted.name,
-            priority: inserted.priority,
-          },
-        });
+            routingKey: rabbitQueueName(inserted.queue),
+            payload: {
+              jobId: inserted.id,
+              queue: inserted.queue,
+              name: inserted.name,
+              priority: inserted.priority,
+            },
+          });
+        }
 
         return { job: inserted, deduplicated: false };
       }
@@ -103,24 +122,27 @@ export class JobsService {
           name: dto.name,
           payload: dto.payload,
           priority,
-          state: 'queued',
+          state: initialState,
+          runAt,
           maxAttempts,
           backoffBaseMs,
           leaseDurationMs,
         })
         .returning();
 
-      await tx.insert(outboxEvents).values({
-        jobId: inserted.id,
-        queue: inserted.queue,
-        routingKey: rabbitQueueName(inserted.queue),
-        payload: {
+      if (!isDelayed) {
+        await tx.insert(outboxEvents).values({
           jobId: inserted.id,
           queue: inserted.queue,
-          name: inserted.name,
-          priority: inserted.priority,
-        },
-      });
+          routingKey: rabbitQueueName(inserted.queue),
+          payload: {
+            jobId: inserted.id,
+            queue: inserted.queue,
+            name: inserted.name,
+            priority: inserted.priority,
+          },
+        });
+      }
 
       return { job: inserted, deduplicated: false };
     });
