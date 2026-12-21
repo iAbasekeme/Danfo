@@ -15,6 +15,9 @@ export interface DanfoClientOptions {
 
 export interface AddJobOptions {
   priority?: PriorityBand;
+  tenantId?: string;
+  concurrencyKey?: string;
+  concurrencyLimit?: number;
   idempotencyKey?: string;
   maxAttempts?: number;
   backoffBaseMs?: number;
@@ -82,6 +85,9 @@ export class DanfoQueue {
       name,
       payload,
       priority: options.priority,
+      tenantId: options.tenantId,
+      concurrencyKey: options.concurrencyKey,
+      concurrencyLimit: options.concurrencyLimit,
       idempotencyKey: options.idempotencyKey,
       maxAttempts: options.maxAttempts,
       backoffBaseMs: options.backoffBaseMs,

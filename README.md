@@ -16,8 +16,8 @@ A distributed background job platform in Node.js + TypeScript.
 
 1. **Core loop** *(done)* — `submit -> PG -> outbox -> Rabbit -> worker -> ack`
 2. **Reliability** *(done)* — leases, reaper, attempt fencing, retries + backoff, DLQ + replay
-3. **Scheduling** *(current)* — delayed + cron jobs, scheduler leader election
-4. **Control** — priority bands, concurrency semaphores, per-tenant rate limits
+3. **Scheduling** *(done)* — delayed + cron jobs, scheduler leader election
+4. **Control** *(current)* — priority bands, concurrency semaphores, per-tenant rate limits
 5. **Observability** — heartbeats, worker health, queue lag, OpenTelemetry traces
 6. **Proof** — chaos tests, k6 load test, benchmarked README
 

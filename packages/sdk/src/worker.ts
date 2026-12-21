@@ -2,21 +2,30 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from 'amqplib';
 import { and, eq, sql } from 'drizzle-orm';
+import { Redis } from 'ioredis';
 import {
   computeBackoffMs,
   createDb,
+  DEFAULT_PRIORITY_WEIGHTS,
   DEFAULT_QUEUE,
   jobAttempts,
   jobs,
+  PRIORITY_BANDS,
   rabbitQueueName,
+  RedisRateLimiter,
+  RedisSemaphore,
   type DbHandle,
   type OutboxJobEnvelope,
+  type PriorityBand,
 } from '@danfo/shared';
 
 export interface WorkerJobContext {
   id: string;
   queue: string;
   name: string;
+  priority: PriorityBand;
+  tenantId: string | null;
+  concurrencyKey: string | null;
   payload: Record<string, unknown>;
   attempt: number;
   maxAttempts: number;
@@ -27,11 +36,23 @@ export type JobHandler = (
   job: WorkerJobContext,
 ) => Promise<Record<string, unknown> | void>;
 
+export interface TenantRateLimitConfig {
+  maxJobs: number;
+  windowMs: number;
+}
+
 export interface DanfoWorkerOptions {
   queue?: string;
   rabbitUrl: string;
   databaseUrl: string;
+  /** Optional Redis URL for concurrency semaphores and per-tenant rate limits. */
+  redisUrl?: string;
+  /** Max concurrent jobs executed by this worker (default: 5). */
   prefetch?: number;
+  /** Weighted round-robin ratios for priority bands (default: critical=6, default=3, low=1). */
+  priorityWeights?: Partial<Record<PriorityBand, number>>;
+  /** Optional per-tenant sliding-window execution rate limit (requires redisUrl). */
+  tenantRateLimit?: TenantRateLimitConfig;
   workerId?: string;
   /** Renew job lease automatically while handler runs (default: true). */
   autoRenewLease?: boolean;
@@ -42,63 +63,175 @@ export class DanfoWorker {
   private readonly queue: string;
   private readonly rabbitUrl: string;
   private readonly databaseUrl: string;
-  private readonly prefetch: number;
+  private readonly redisUrl?: string;
+  private readonly concurrency: number;
   private readonly workerId: string;
   private readonly autoRenewLease: boolean;
+  private readonly tenantRateLimit?: TenantRateLimitConfig;
   private readonly handler: JobHandler;
+  private readonly weightSchedule: PriorityBand[];
 
   private dbHandle: DbHandle | null = null;
+  private redis: Redis | null = null;
+  private semaphore: RedisSemaphore | null = null;
+  private rateLimiter: RedisRateLimiter | null = null;
   private connection: ChannelModel | null = null;
   private channel: Channel | null = null;
-  private consumerTag: string | null = null;
+  private readonly consumerTags: string[] = [];
+
+  private readonly buffers: Record<PriorityBand, ConsumeMessage[]> = {
+    critical: [],
+    default: [],
+    low: [],
+  };
+  private scheduleCursor = 0;
+  private inFlight = 0;
+  private stopping = false;
 
   constructor(options: DanfoWorkerOptions) {
     this.queue = options.queue ?? DEFAULT_QUEUE;
     this.rabbitUrl = options.rabbitUrl;
     this.databaseUrl = options.databaseUrl;
-    this.prefetch = options.prefetch ?? 5;
+    this.redisUrl = options.redisUrl;
+    this.concurrency = Math.max(1, options.prefetch ?? 5);
     this.workerId =
       options.workerId ?? `${os.hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
     this.autoRenewLease = options.autoRenewLease ?? true;
+    this.tenantRateLimit = options.tenantRateLimit;
     this.handler = options.handler;
+
+    const weights: Record<PriorityBand, number> = {
+      ...DEFAULT_PRIORITY_WEIGHTS,
+      ...options.priorityWeights,
+    };
+    this.weightSchedule = [];
+    for (const band of PRIORITY_BANDS) {
+      const count = Math.max(1, Math.floor(weights[band]));
+      for (let i = 0; i < count; i++) {
+        this.weightSchedule.push(band);
+      }
+    }
   }
 
   async start(): Promise<void> {
+    this.stopping = false;
     this.dbHandle = createDb(this.databaseUrl);
+    if (this.redisUrl) {
+      this.redis = new Redis(this.redisUrl, {
+        maxRetriesPerRequest: 2,
+        enableReadyCheck: true,
+      });
+      this.semaphore = new RedisSemaphore(this.redis);
+      this.rateLimiter = new RedisRateLimiter(this.redis);
+    }
+
     this.connection = await amqp.connect(this.rabbitUrl);
     this.channel = await this.connection.createChannel();
 
-    const amqpQueue = rabbitQueueName(this.queue);
-    await this.channel.assertQueue(amqpQueue, { durable: true });
-    await this.channel.prefetch(this.prefetch);
+    // Allow enough prefetched messages across the 3 priority bands for weighted selection
+    await this.channel.prefetch(this.concurrency * PRIORITY_BANDS.length);
 
-    const { consumerTag } = await this.channel.consume(
-      amqpQueue,
-      (msg) => {
-        if (!msg) return;
-        void this.handleMessage(msg);
-      },
-      { noAck: false },
-    );
+    for (const band of PRIORITY_BANDS) {
+      const amqpQueue = rabbitQueueName(this.queue, band);
+      await this.channel.assertQueue(amqpQueue, { durable: true });
+      const { consumerTag } = await this.channel.consume(
+        amqpQueue,
+        (msg) => {
+          if (!msg) return;
+          this.buffers[band].push(msg);
+          this.drain();
+        },
+        { noAck: false },
+      );
+      this.consumerTags.push(consumerTag);
+    }
 
-    this.consumerTag = consumerTag;
     console.log(
-      `[danfo:worker:${this.workerId}] Listening on ${amqpQueue} (prefetch=${this.prefetch})`,
+      `[danfo:worker:${this.workerId}] Listening on queue "${this.queue}" bands=[${PRIORITY_BANDS.join(',')}] (concurrency=${this.concurrency})`,
     );
   }
 
   async stop(): Promise<void> {
-    if (this.channel && this.consumerTag) {
-      await this.channel.cancel(this.consumerTag);
-      this.consumerTag = null;
+    this.stopping = true;
+    if (this.channel) {
+      for (const tag of this.consumerTags) {
+        try {
+          await this.channel.cancel(tag);
+        } catch {
+          // ignore if channel is already closing
+        }
+      }
+      this.consumerTags.length = 0;
     }
+
+    // Requeue any buffered messages that were never started
+    if (this.channel) {
+      for (const band of PRIORITY_BANDS) {
+        while (this.buffers[band].length > 0) {
+          const msg = this.buffers[band].shift();
+          if (msg) {
+            try {
+              this.channel.nack(msg, false, true);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+
     await this.channel?.close();
     await this.connection?.close();
+    await this.redis?.quit();
     await this.dbHandle?.close();
     this.channel = null;
     this.connection = null;
+    this.redis = null;
+    this.semaphore = null;
+    this.rateLimiter = null;
     this.dbHandle = null;
     console.log(`[danfo:worker:${this.workerId}] Stopped.`);
+  }
+
+  private pickNextMessage(): ConsumeMessage | null {
+    const len = this.weightSchedule.length;
+    for (let i = 0; i < len; i++) {
+      const idx = (this.scheduleCursor + i) % len;
+      const band = this.weightSchedule[idx];
+      if (this.buffers[band].length > 0) {
+        this.scheduleCursor = (idx + 1) % len;
+        return this.buffers[band].shift() ?? null;
+      }
+    }
+    return null;
+  }
+
+  private drain(): void {
+    if (this.stopping) return;
+    while (this.inFlight < this.concurrency) {
+      const next = this.pickNextMessage();
+      if (!next) break;
+      this.inFlight++;
+      void this.handleMessage(next).finally(() => {
+        this.inFlight--;
+        this.drain();
+      });
+    }
+  }
+
+  private async deferJob(jobId: string, delayMs: number): Promise<void> {
+    const db = this.dbHandle?.db;
+    if (!db) return;
+    const now = new Date();
+    const nextRunAt = new Date(now.getTime() + Math.max(50, delayMs));
+    await db
+      .update(jobs)
+      .set({
+        state: 'scheduled',
+        runAt: nextRunAt,
+        updatedAt: now,
+      })
+      .where(and(eq(jobs.id, jobId), eq(jobs.state, 'queued')));
   }
 
   private async handleMessage(msg: ConsumeMessage): Promise<void> {
@@ -115,35 +248,14 @@ export class DanfoWorker {
       return;
     }
 
-    // 1. Atomically claim the job and acquire a lease in Postgres
-    const claimed = await db.transaction(async (tx) => {
-      const [row] = await tx
-        .update(jobs)
-        .set({
-          state: 'active',
-          attempt: sql`${jobs.attempt} + 1`,
-          leasedBy: this.workerId,
-          leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(jobs.id, envelope.jobId), eq(jobs.state, 'queued')))
-        .returning();
+    // 1. Peek queued job metadata for control checks (rate limit & semaphore)
+    const [candidate] = await db
+      .select()
+      .from(jobs)
+      .where(and(eq(jobs.id, envelope.jobId), eq(jobs.state, 'queued')))
+      .limit(1);
 
-      if (!row) {
-        return null;
-      }
-
-      await tx.insert(jobAttempts).values({
-        jobId: row.id,
-        attemptNumber: row.attempt,
-        workerId: this.workerId,
-        status: 'running',
-      });
-
-      return row;
-    });
-
-    if (!claimed) {
+    if (!candidate) {
       console.log(
         `[danfo:worker:${this.workerId}] Skipping job ${envelope.jobId} (already claimed or finished)`,
       );
@@ -151,188 +263,280 @@ export class DanfoWorker {
       return;
     }
 
-    // 2. Start automatic lease renewal while handler executes
-    const abortController = new AbortController();
-    let renewTimer: NodeJS.Timeout | null = null;
-    if (this.autoRenewLease) {
-      const renewIntervalMs = Math.max(200, Math.floor(claimed.leaseDurationMs / 3));
-      renewTimer = setInterval(() => {
-        void db
-          .update(jobs)
-          .set({
-            leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(jobs.id, claimed.id),
-              eq(jobs.attempt, claimed.attempt),
-              eq(jobs.state, 'active'),
-              eq(jobs.leasedBy, this.workerId),
-            ),
-          )
-          .returning({ id: jobs.id })
-          .then((rows) => {
-            if (rows.length === 0) {
-              console.warn(
-                `[danfo:worker:${this.workerId}] Lost lease for job ${claimed.id} (attempt #${claimed.attempt}); aborting handler`,
-              );
-              abortController.abort(new Error('Job lease lost'));
-              if (renewTimer) {
-                clearInterval(renewTimer);
-                renewTimer = null;
-              }
-            }
-          })
-          .catch((err) => {
-            console.error(
-              `[danfo:worker:${this.workerId}] Lease renewal failed for job ${claimed.id}:`,
-              err,
-            );
-          });
-      }, renewIntervalMs);
+    // 2. Per-tenant sliding-window rate limit check (Redis)
+    if (this.rateLimiter && this.tenantRateLimit && candidate.tenantId) {
+      const rl = await this.rateLimiter.consume(
+        `tenant:${candidate.tenantId}`,
+        `${candidate.id}:${Date.now()}:${randomUUID().slice(0, 6)}`,
+        this.tenantRateLimit.maxJobs,
+        this.tenantRateLimit.windowMs,
+      );
+      if (!rl.allowed) {
+        await this.deferJob(candidate.id, rl.retryAfterMs);
+        channel.ack(msg);
+        console.log(
+          `[danfo:worker:${this.workerId}] Rate-limited tenant="${candidate.tenantId}" job=${candidate.id} -> deferred ${rl.retryAfterMs}ms`,
+        );
+        return;
+      }
+    }
+
+    // 3. Distributed concurrency semaphore check (Redis)
+    let heldSemaphore: { key: string; token: string } | null = null;
+    if (
+      this.semaphore &&
+      candidate.concurrencyKey &&
+      candidate.concurrencyLimit &&
+      candidate.concurrencyLimit > 0
+    ) {
+      const token = `${this.workerId}:${candidate.id}:${randomUUID().slice(0, 8)}`;
+      const sem = await this.semaphore.acquire(
+        candidate.concurrencyKey,
+        token,
+        candidate.concurrencyLimit,
+        candidate.leaseDurationMs,
+      );
+      if (!sem.acquired) {
+        const jitterDelay = 150 + Math.floor(Math.random() * 150);
+        await this.deferJob(candidate.id, jitterDelay);
+        channel.ack(msg);
+        console.log(
+          `[danfo:worker:${this.workerId}] Concurrency limit reached for key="${candidate.concurrencyKey}" (${sem.activeCount}/${candidate.concurrencyLimit}) job=${candidate.id} -> deferred ${jitterDelay}ms`,
+        );
+        return;
+      }
+      heldSemaphore = { key: candidate.concurrencyKey, token };
     }
 
     try {
-      const result = await this.handler({
-        id: claimed.id,
-        queue: claimed.queue,
-        name: claimed.name,
-        payload: claimed.payload,
-        attempt: claimed.attempt,
-        maxAttempts: claimed.maxAttempts,
-        signal: abortController.signal,
-      });
-
-      if (renewTimer) {
-        clearInterval(renewTimer);
-        renewTimer = null;
-      }
-
-      // 3. Fenced completion write: rejected if attempt # or lease owner changed
-      const accepted = await db.transaction(async (tx) => {
-        const now = new Date();
-        const updated = await tx
+      // 4. Atomically claim the job and acquire a lease in Postgres
+      const claimed = await db.transaction(async (tx) => {
+        const [row] = await tx
           .update(jobs)
           .set({
-            state: 'completed',
-            result: result ?? null,
-            leasedBy: null,
-            leaseExpiresAt: null,
-            completedAt: now,
-            updatedAt: now,
+            state: 'active',
+            attempt: sql`${jobs.attempt} + 1`,
+            leasedBy: this.workerId,
+            leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
+            updatedAt: new Date(),
           })
-          .where(
-            and(
-              eq(jobs.id, claimed.id),
-              eq(jobs.attempt, claimed.attempt),
-              eq(jobs.state, 'active'),
-              eq(jobs.leasedBy, this.workerId),
-            ),
-          )
-          .returning({ id: jobs.id });
+          .where(and(eq(jobs.id, envelope.jobId), eq(jobs.state, 'queued')))
+          .returning();
 
-        if (updated.length === 0) {
-          return false;
+        if (!row) {
+          return null;
         }
 
-        await tx
-          .update(jobAttempts)
-          .set({
-            status: 'completed',
-            finishedAt: now,
-          })
-          .where(
-            and(
-              eq(jobAttempts.jobId, claimed.id),
-              eq(jobAttempts.attemptNumber, claimed.attempt),
-            ),
-          );
+        await tx.insert(jobAttempts).values({
+          jobId: row.id,
+          attemptNumber: row.attempt,
+          workerId: this.workerId,
+          status: 'running',
+        });
 
-        return true;
+        return row;
       });
 
-      channel.ack(msg);
-      if (accepted) {
-        console.log(
-          `[danfo:worker:${this.workerId}] Completed job ${claimed.id} (${claimed.name}, attempt #${claimed.attempt})`,
-        );
-      } else {
-        console.warn(
-          `[danfo:worker:${this.workerId}] Fenced out: late completion rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
-        );
-      }
-    } catch (err) {
-      if (renewTimer) {
-        clearInterval(renewTimer);
-        renewTimer = null;
+      if (!claimed) {
+        channel.ack(msg);
+        return;
       }
 
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      const willRetry = claimed.attempt < claimed.maxAttempts;
-      const backoffMs = willRetry
-        ? computeBackoffMs(claimed.attempt, claimed.backoffBaseMs)
-        : 0;
+      // 5. Start automatic lease + semaphore renewal while handler executes
+      const abortController = new AbortController();
+      let renewTimer: NodeJS.Timeout | null = null;
+      if (this.autoRenewLease) {
+        const renewIntervalMs = Math.max(200, Math.floor(claimed.leaseDurationMs / 3));
+        renewTimer = setInterval(() => {
+          if (heldSemaphore && this.semaphore) {
+            void this.semaphore
+              .renew(heldSemaphore.key, heldSemaphore.token, claimed.leaseDurationMs)
+              .catch(() => {});
+          }
+          void db
+            .update(jobs)
+            .set({
+              leaseExpiresAt: sql`NOW() + (${jobs.leaseDurationMs} * interval '1 millisecond')`,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(jobs.id, claimed.id),
+                eq(jobs.attempt, claimed.attempt),
+                eq(jobs.state, 'active'),
+                eq(jobs.leasedBy, this.workerId),
+              ),
+            )
+            .returning({ id: jobs.id })
+            .then((rows) => {
+              if (rows.length === 0) {
+                console.warn(
+                  `[danfo:worker:${this.workerId}] Lost lease for job ${claimed.id} (attempt #${claimed.attempt}); aborting handler`,
+                );
+                abortController.abort(new Error('Job lease lost'));
+                if (renewTimer) {
+                  clearInterval(renewTimer);
+                  renewTimer = null;
+                }
+              }
+            })
+            .catch((err) => {
+              console.error(
+                `[danfo:worker:${this.workerId}] Lease renewal failed for job ${claimed.id}:`,
+                err,
+              );
+            });
+        }, renewIntervalMs);
+      }
 
-      // 4. Fenced failure write: schedule retry with backoff OR move to dead (DLQ)
-      const accepted = await db.transaction(async (tx) => {
-        const now = new Date();
-        const nextRunAt = willRetry ? new Date(now.getTime() + backoffMs) : undefined;
+      try {
+        const result = await this.handler({
+          id: claimed.id,
+          queue: claimed.queue,
+          name: claimed.name,
+          priority: claimed.priority,
+          tenantId: claimed.tenantId,
+          concurrencyKey: claimed.concurrencyKey,
+          payload: claimed.payload,
+          attempt: claimed.attempt,
+          maxAttempts: claimed.maxAttempts,
+          signal: abortController.signal,
+        });
 
-        const updated = await tx
-          .update(jobs)
-          .set({
-            state: willRetry ? 'scheduled' : 'dead',
-            ...(nextRunAt ? { runAt: nextRunAt } : {}),
-            leasedBy: null,
-            leaseExpiresAt: null,
-            lastError: errorMessage,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(jobs.id, claimed.id),
-              eq(jobs.attempt, claimed.attempt),
-              eq(jobs.state, 'active'),
-              eq(jobs.leasedBy, this.workerId),
-            ),
-          )
-          .returning({ id: jobs.id });
-
-        if (updated.length === 0) {
-          return false;
+        if (renewTimer) {
+          clearInterval(renewTimer);
+          renewTimer = null;
         }
 
-        await tx
-          .update(jobAttempts)
-          .set({
-            status: 'failed',
-            error: errorMessage,
-            finishedAt: now,
-          })
-          .where(
-            and(
-              eq(jobAttempts.jobId, claimed.id),
-              eq(jobAttempts.attemptNumber, claimed.attempt),
-            ),
+        // 6. Fenced completion write
+        const accepted = await db.transaction(async (tx) => {
+          const now = new Date();
+          const updated = await tx
+            .update(jobs)
+            .set({
+              state: 'completed',
+              result: result ?? null,
+              leasedBy: null,
+              leaseExpiresAt: null,
+              completedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(jobs.id, claimed.id),
+                eq(jobs.attempt, claimed.attempt),
+                eq(jobs.state, 'active'),
+                eq(jobs.leasedBy, this.workerId),
+              ),
+            )
+            .returning({ id: jobs.id });
+
+          if (updated.length === 0) {
+            return false;
+          }
+
+          await tx
+            .update(jobAttempts)
+            .set({
+              status: 'completed',
+              finishedAt: now,
+            })
+            .where(
+              and(
+                eq(jobAttempts.jobId, claimed.id),
+                eq(jobAttempts.attemptNumber, claimed.attempt),
+              ),
+            );
+
+          return true;
+        });
+
+        channel.ack(msg);
+        if (accepted) {
+          console.log(
+            `[danfo:worker:${this.workerId}] Completed job ${claimed.id} (${claimed.name}, priority=${claimed.priority}, attempt #${claimed.attempt})`,
           );
+        } else {
+          console.warn(
+            `[danfo:worker:${this.workerId}] Fenced out: late completion rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
+          );
+        }
+      } catch (err) {
+        if (renewTimer) {
+          clearInterval(renewTimer);
+          renewTimer = null;
+        }
 
-        return true;
-      });
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        const willRetry = claimed.attempt < claimed.maxAttempts;
+        const backoffMs = willRetry
+          ? computeBackoffMs(claimed.attempt, claimed.backoffBaseMs)
+          : 0;
 
-      channel.ack(msg);
-      if (!accepted) {
-        console.warn(
-          `[danfo:worker:${this.workerId}] Fenced out: late failure rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
-        );
-      } else if (willRetry) {
-        console.warn(
-          `[danfo:worker:${this.workerId}] Job ${claimed.id} failed (attempt #${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> retrying in ${backoffMs}ms`,
-        );
-      } else {
-        console.error(
-          `[danfo:worker:${this.workerId}] Job ${claimed.id} exhausted attempts (#${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> dead (DLQ)`,
-        );
+        // 7. Fenced failure write
+        const accepted = await db.transaction(async (tx) => {
+          const now = new Date();
+          const nextRunAt = willRetry ? new Date(now.getTime() + backoffMs) : undefined;
+
+          const updated = await tx
+            .update(jobs)
+            .set({
+              state: willRetry ? 'scheduled' : 'dead',
+              ...(nextRunAt ? { runAt: nextRunAt } : {}),
+              leasedBy: null,
+              leaseExpiresAt: null,
+              lastError: errorMessage,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(jobs.id, claimed.id),
+                eq(jobs.attempt, claimed.attempt),
+                eq(jobs.state, 'active'),
+                eq(jobs.leasedBy, this.workerId),
+              ),
+            )
+            .returning({ id: jobs.id });
+
+          if (updated.length === 0) {
+            return false;
+          }
+
+          await tx
+            .update(jobAttempts)
+            .set({
+              status: 'failed',
+              error: errorMessage,
+              finishedAt: now,
+            })
+            .where(
+              and(
+                eq(jobAttempts.jobId, claimed.id),
+                eq(jobAttempts.attemptNumber, claimed.attempt),
+              ),
+            );
+
+          return true;
+        });
+
+        channel.ack(msg);
+        if (!accepted) {
+          console.warn(
+            `[danfo:worker:${this.workerId}] Fenced out: late failure rejected for job ${claimed.id} (attempt #${claimed.attempt})`,
+          );
+        } else if (willRetry) {
+          console.warn(
+            `[danfo:worker:${this.workerId}] Job ${claimed.id} failed (attempt #${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> retrying in ${backoffMs}ms`,
+          );
+        } else {
+          console.error(
+            `[danfo:worker:${this.workerId}] Job ${claimed.id} exhausted attempts (#${claimed.attempt}/${claimed.maxAttempts}): ${errorMessage} -> dead (DLQ)`,
+          );
+        }
+      }
+    } finally {
+      if (heldSemaphore && this.semaphore) {
+        await this.semaphore.release(heldSemaphore.key, heldSemaphore.token).catch(() => {});
       }
     }
   }
