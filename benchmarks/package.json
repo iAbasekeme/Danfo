@@ -1,0 +1,17 @@
+{
+  "name": "@danfo/benchmarks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "chaos": "tsx chaos-test.ts",
+    "bench": "tsx e2e-benchmark.ts"
+  },
+  "dependencies": {
+    "@danfo/sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2"
+  }
+}
